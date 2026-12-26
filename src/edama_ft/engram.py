@@ -323,6 +323,49 @@ class EdamaEngramLayer(nn.Module):
         raw_ids: torch.Tensor,
         prev_compressed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.multi_head_embedding.cpu_offload and raw_ids.is_cuda and not torch.is_grad_enabled():
+            raw_cpu = raw_ids.to("cpu", non_blocking=False)
+            lt = self.hasher.lookup_table
+            lt_cpu = lt if lt.device.type == "cpu" else lt.to("cpu")
+            clamped_cpu = raw_cpu.clamp(min=0, max=lt_cpu.numel() - 1)
+            comp_cpu = lt_cpu[clamped_cpu]
+            pad_k = self.hasher.max_ngram_size - 1
+            if prev_compressed is not None and prev_compressed.shape[0] == raw_cpu.shape[0]:
+                prev_cpu = prev_compressed if prev_compressed.device.type == "cpu" else prev_compressed.to("cpu")
+                window = torch.cat([prev_cpu, comp_cpu], dim=1)
+            else:
+                pad = torch.full((raw_cpu.shape[0], pad_k), self.hasher.compressed_pad_id, dtype=torch.long)
+                window = torch.cat([pad, comp_cpu], dim=1)
+            seq_len = raw_cpu.shape[1]
+            mults = self.hasher.multipliers
+            mults_cpu = mults if mults.device.type == "cpu" else mults.to("cpu")
+            hmods = self.hasher.head_mods
+            hmods_cpu = hmods if hmods.device.type == "cpu" else hmods.to("cpu")
+            shifts = [window[:, pad_k - k : pad_k - k + seq_len] for k in range(self.hasher.max_ngram_size)]
+            all_hashes: list[torch.Tensor] = []
+            mod_offset = 0
+            for idx, n in enumerate(range(2, self.hasher.max_ngram_size + 1)):
+                mix = shifts[0] * mults_cpu[0]
+                for k in range(1, n):
+                    mix = torch.bitwise_xor(mix, shifts[k] * mults_cpu[k])
+                mix = torch.bitwise_and(mix, 0x7FFFFFFFFFFFFFFF)
+                n_heads = self.hasher.ngram_head_counts[idx]
+                for j in range(n_heads):
+                    all_hashes.append(torch.remainder(mix, hmods_cpu[mod_offset + j]))
+                mod_offset += n_heads
+            hashes_cpu = torch.stack(all_hashes, dim=-1)
+            offs_cpu = self.multi_head_embedding.offsets
+            offs_cpu = offs_cpu if offs_cpu.device.type == "cpu" else offs_cpu.to("cpu")
+            emb_cpu = self.multi_head_embedding.embedding(hashes_cpu + offs_cpu).flatten(start_dim=-2)
+            uni_cpu = self.uni_embed(comp_cpu)
+            dst_dev = self.uni_proj.weight.device
+            dst_dt = self.uni_proj.weight.dtype
+            emb_gpu = emb_cpu.to(device=dst_dev, dtype=dst_dt, non_blocking=True)
+            uni_gpu = uni_cpu.to(device=dst_dev, dtype=dst_dt, non_blocking=True)
+            embeds = emb_gpu + self.uni_proj(uni_gpu)
+            new_prev = window[:, -pad_k:].to(device=raw_ids.device, non_blocking=True)
+            return embeds, hashes_cpu, new_prev
+
         hashes, new_prev = self.hasher(raw_ids, prev_compressed=prev_compressed)
         embeds = self.multi_head_embedding(hashes).flatten(start_dim=-2)
         clamped = raw_ids.clamp(min=0, max=self.hasher.lookup_table.numel() - 1)
@@ -366,7 +409,16 @@ class EdamaEngramLayer(nn.Module):
 
         delta = (gated_value + conv_out) * self.output_scale.to(dtype=target_dtype)
 
-        attn_active = self.attn_scale.requires_grad or float(self.attn_scale.detach().abs().item()) > 0.0
+        if self.attn_scale.requires_grad:
+            attn_active = True
+        else:
+            ver = (int(self.attn_scale._version), self.attn_scale.data_ptr())
+            cached = getattr(self, "_attn_active_cache", None)
+            if cached is not None and cached[0] == ver:
+                attn_active = cached[1]
+            else:
+                attn_active = float(self.attn_scale.detach().abs().item()) > 0.0
+                self._attn_active_cache = (ver, attn_active)
         if attn_active or use_session:
             bsz, seq_len, _ = normed_query.shape
             attn_mask: torch.Tensor | None = None
@@ -592,6 +644,7 @@ class EngramAttachment:
         if getattr(self._backbone, "_edama_engram_attached", False):
             raise RuntimeError("EdamaEngramSidecar is already attached to this backbone.")
         self._backbone._edama_engram_attached = True
+        self._backbone._edama_active_sidecar = sidecar
         backbone = self._backbone
 
         def embed_hook(_mod, args, _output):
@@ -639,6 +692,7 @@ class EngramAttachment:
             h.remove()
         self._handles.clear()
         self._backbone._edama_engram_attached = False
+        self._backbone._edama_active_sidecar = None
         self.sidecar.reset_state()
 
     def __enter__(self) -> EngramAttachment:

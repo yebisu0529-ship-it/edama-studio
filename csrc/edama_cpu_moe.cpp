@@ -8,6 +8,13 @@
 #include <thread>
 #include <vector>
 
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#define EDAMA_HAS_AVX512 1
+#else
+#define EDAMA_HAS_AVX512 0
+#endif
+
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #define EDAMA_HAS_AVX2_FMA 1
@@ -205,6 +212,188 @@ inline void deinterleave2(const float* v, int32_t d, float* v0, float* v1) {
     }
 }
 
+#if EDAMA_HAS_AVX512
+inline void dot_q2_group64_4rows_avx512(
+    const uint8_t* q_base,
+    size_t row_bytes,
+    const uint16_t* s_base,
+    size_t sc_stride,
+    int32_t n_groups,
+    const float* v0,
+    const float* v1,
+    const float* v2,
+    const float* v3,
+    float& out0,
+    float& out1,
+    float& out2,
+    float& out3
+) {
+    const __m128i mask3 = _mm_set1_epi8(0x03);
+    const __m128i ones = _mm_set1_epi8(0x01);
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps();
+    __m512 acc3 = _mm512_setzero_ps();
+
+    const uint8_t* q0 = q_base;
+    const uint8_t* q1 = q_base + row_bytes;
+    const uint8_t* q2 = q_base + 2 * row_bytes;
+    const uint8_t* q3 = q_base + 3 * row_bytes;
+
+    const uint16_t* s0 = s_base;
+    const uint16_t* s1 = s_base + sc_stride;
+    const uint16_t* s2 = s_base + 2 * sc_stride;
+    const uint16_t* s3 = s_base + 3 * sc_stride;
+
+    for (int32_t g = 0; g < n_groups; ++g) {
+        const int32_t qb = g << 4;
+        const __m512 zv0 = _mm512_loadu_ps(v0 + qb);
+        const __m512 zv1 = _mm512_loadu_ps(v1 + qb);
+        const __m512 zv2 = _mm512_loadu_ps(v2 + qb);
+        const __m512 zv3 = _mm512_loadu_ps(v3 + qb);
+
+        auto accum_row = [&](const uint8_t* qr, const uint16_t* sr, __m512& acc) {
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qr + qb));
+            const __m128i c0 = _mm_sub_epi8(_mm_and_si128(raw, mask3), ones);
+            const __m128i c1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 2), mask3), ones);
+            const __m128i c2 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask3), ones);
+            const __m128i c3 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 6), mask3), ones);
+            __m512 gacc = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c0)), zv0);
+            gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c1)), zv1, gacc);
+            gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c2)), zv2, gacc);
+            gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c3)), zv3, gacc);
+            acc = _mm512_fmadd_ps(gacc, _mm512_set1_ps(fp16_to_f32(sr[g])), acc);
+        };
+        accum_row(q0, s0, acc0);
+        accum_row(q1, s1, acc1);
+        accum_row(q2, s2, acc2);
+        accum_row(q3, s3, acc3);
+    }
+    out0 = _mm512_reduce_add_ps(acc0);
+    out1 = _mm512_reduce_add_ps(acc1);
+    out2 = _mm512_reduce_add_ps(acc2);
+    out3 = _mm512_reduce_add_ps(acc3);
+}
+
+inline float dot_q2_group64_row_avx512(
+    const uint8_t* q_row,
+    const uint16_t* s_row,
+    int32_t n_groups,
+    const float* v0,
+    const float* v1,
+    const float* v2,
+    const float* v3
+) {
+    const __m128i mask3 = _mm_set1_epi8(0x03);
+    const __m128i ones = _mm_set1_epi8(0x01);
+    __m512 acc = _mm512_setzero_ps();
+    for (int32_t g = 0; g < n_groups; ++g) {
+        const int32_t qb = g << 4;
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_row + qb));
+        const __m128i c0 = _mm_sub_epi8(_mm_and_si128(raw, mask3), ones);
+        const __m128i c1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 2), mask3), ones);
+        const __m128i c2 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask3), ones);
+        const __m128i c3 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 6), mask3), ones);
+        __m512 gacc = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c0)), _mm512_loadu_ps(v0 + qb));
+        gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c1)), _mm512_loadu_ps(v1 + qb), gacc);
+        gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c2)), _mm512_loadu_ps(v2 + qb), gacc);
+        gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(c3)), _mm512_loadu_ps(v3 + qb), gacc);
+        acc = _mm512_fmadd_ps(gacc, _mm512_set1_ps(fp16_to_f32(s_row[g])), acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+
+inline void dot_int4_group64_4rows_avx512(
+    const uint8_t* p_base,
+    size_t row_bytes,
+    const uint16_t* s_base,
+    size_t sc_stride,
+    int32_t n_groups,
+    const float* v0,
+    const float* v1,
+    float& out0,
+    float& out1,
+    float& out2,
+    float& out3
+) {
+    const __m128i mask_f = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(0x08);
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps();
+    __m512 acc3 = _mm512_setzero_ps();
+
+    const uint8_t* p0 = p_base;
+    const uint8_t* p1 = p_base + row_bytes;
+    const uint8_t* p2 = p_base + 2 * row_bytes;
+    const uint8_t* p3 = p_base + 3 * row_bytes;
+
+    const uint16_t* s0 = s_base;
+    const uint16_t* s1 = s_base + sc_stride;
+    const uint16_t* s2 = s_base + 2 * sc_stride;
+    const uint16_t* s3 = s_base + 3 * sc_stride;
+
+    for (int32_t g = 0; g < n_groups; ++g) {
+        const int32_t qb = g << 5;
+        const __m512 zv0_0 = _mm512_loadu_ps(v0 + qb);
+        const __m512 zv0_1 = _mm512_loadu_ps(v0 + qb + 16);
+        const __m512 zv1_0 = _mm512_loadu_ps(v1 + qb);
+        const __m512 zv1_1 = _mm512_loadu_ps(v1 + qb + 16);
+
+        auto accum_row = [&](const uint8_t* pr, const uint16_t* sr, __m512& acc) {
+            const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + qb));
+            const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + qb + 16));
+            const __m128i lo0 = _mm_sub_epi8(_mm_and_si128(raw0, mask_f), eight);
+            const __m128i hi0 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw0, 4), mask_f), eight);
+            const __m128i lo1 = _mm_sub_epi8(_mm_and_si128(raw1, mask_f), eight);
+            const __m128i hi1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw1, 4), mask_f), eight);
+
+            __m512 gacc = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo0)), zv0_0);
+            gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi0)), zv1_0, gacc);
+            gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo1)), zv0_1, gacc);
+            gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi1)), zv1_1, gacc);
+            acc = _mm512_fmadd_ps(gacc, _mm512_set1_ps(bf16_to_f32(sr[g])), acc);
+        };
+        accum_row(p0, s0, acc0);
+        accum_row(p1, s1, acc1);
+        accum_row(p2, s2, acc2);
+        accum_row(p3, s3, acc3);
+    }
+    out0 = _mm512_reduce_add_ps(acc0);
+    out1 = _mm512_reduce_add_ps(acc1);
+    out2 = _mm512_reduce_add_ps(acc2);
+    out3 = _mm512_reduce_add_ps(acc3);
+}
+
+inline float dot_int4_group64_row_avx512(
+    const uint8_t* p_row,
+    const uint16_t* s_row,
+    int32_t n_groups,
+    const float* v0,
+    const float* v1
+) {
+    const __m128i mask_f = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(0x08);
+    __m512 acc = _mm512_setzero_ps();
+    for (int32_t g = 0; g < n_groups; ++g) {
+        const int32_t qb = g << 5;
+        const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_row + qb));
+        const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_row + qb + 16));
+        const __m128i lo0 = _mm_sub_epi8(_mm_and_si128(raw0, mask_f), eight);
+        const __m128i hi0 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw0, 4), mask_f), eight);
+        const __m128i lo1 = _mm_sub_epi8(_mm_and_si128(raw1, mask_f), eight);
+        const __m128i hi1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw1, 4), mask_f), eight);
+
+        __m512 gacc = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo0)), _mm512_loadu_ps(v0 + qb));
+        gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi0)), _mm512_loadu_ps(v1 + qb), gacc);
+        gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo1)), _mm512_loadu_ps(v0 + qb + 16), gacc);
+        gacc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi1)), _mm512_loadu_ps(v1 + qb + 16), gacc);
+        acc = _mm512_fmadd_ps(gacc, _mm512_set1_ps(bf16_to_f32(s_row[g])), acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+#endif
+
 #if EDAMA_HAS_AVX2_FMA
 inline float hsum256(__m256 x) {
     __m128 hi = _mm256_extractf128_ps(x, 1);
@@ -361,6 +550,9 @@ EDAMA_API int32_t edama_cpu_moe_backend_info(void) {
 #if EDAMA_HAS_AVX2_FMA
     flags |= 2;
 #endif
+#if EDAMA_HAS_AVX512
+    flags |= 8;
+#endif
     return flags;
 }
 
@@ -423,29 +615,62 @@ EDAMA_API void edama_cpu_moe_ternary_f32(
     }
 
     std::vector<float> hidden(static_cast<size_t>(S) * M);
-    const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (up_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, up_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / M);
-            int32_t row = static_cast<int32_t>(idx % M);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
-            const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v2 = xv2.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v3 = xv3.data() + static_cast<size_t>(ap.tok) * nb_k;
-#if EDAMA_HAS_AVX2_FMA
-            float u = dot_q2_group64_row_avx2(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
-#else
-            float u = dot_q2_group64_row_scalar(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
+#if EDAMA_HAS_AVX512
+    if ((M & 3) == 0) {
+        const int32_t m_blocks = M >> 2;
+        const int64_t up_blocks = static_cast<int64_t>(S) * m_blocks;
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (up_blocks + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, up_blocks);
+            for (int64_t blk = start; blk < end; ++blk) {
+                int32_t s = static_cast<int32_t>(blk / m_blocks);
+                int32_t row = static_cast<int32_t>(blk % m_blocks) << 2;
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
+                const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v2 = xv2.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v3 = xv3.data() + static_cast<size_t>(ap.tok) * nb_k;
+                float u0, u1, u2, u3;
+                dot_q2_group64_4rows_avx512(up_q2 + row_off, static_cast<size_t>(nb_k), up_scales_fp16 + sc_off, static_cast<size_t>(g_k), g_k, v0, v1, v2, v3, u0, u1, u2, u3);
+                float* hdst = hidden.data() + static_cast<size_t>(s) * M + row;
+                hdst[0] = apply_act(u0, is_relu2);
+                hdst[1] = apply_act(u1, is_relu2);
+                hdst[2] = apply_act(u2, is_relu2);
+                hdst[3] = apply_act(u3, is_relu2);
+            }
+        });
+    } else
 #endif
-            hidden[idx] = apply_act(u, is_relu2);
-        }
-    });
+    {
+        const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (up_total + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, up_total);
+            for (int64_t idx = start; idx < end; ++idx) {
+                int32_t s = static_cast<int32_t>(idx / M);
+                int32_t row = static_cast<int32_t>(idx % M);
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
+                const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v2 = xv2.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v3 = xv3.data() + static_cast<size_t>(ap.tok) * nb_k;
+#if EDAMA_HAS_AVX512
+                float u = dot_q2_group64_row_avx512(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
+#elif EDAMA_HAS_AVX2_FMA
+                float u = dot_q2_group64_row_avx2(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
+#else
+                float u = dot_q2_group64_row_scalar(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
+#endif
+                hidden[idx] = apply_act(u, is_relu2);
+            }
+        });
+    }
 
     std::vector<float> hv0(static_cast<size_t>(S) * nb_m);
     std::vector<float> hv1(static_cast<size_t>(S) * nb_m);
@@ -463,28 +688,56 @@ EDAMA_API void edama_cpu_moe_ternary_f32(
     }
 
     std::vector<float> y_buf(static_cast<size_t>(S) * K);
-    const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (down_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, down_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / K);
-            int32_t row = static_cast<int32_t>(idx % K);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
-            const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
-            const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
-            const float* v2 = hv2.data() + static_cast<size_t>(s) * nb_m;
-            const float* v3 = hv3.data() + static_cast<size_t>(s) * nb_m;
-#if EDAMA_HAS_AVX2_FMA
-            y_buf[idx] = dot_q2_group64_row_avx2(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
-#else
-            y_buf[idx] = dot_q2_group64_row_scalar(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
+#if EDAMA_HAS_AVX512
+    if ((K & 3) == 0) {
+        const int32_t k_blocks = K >> 2;
+        const int64_t dn_blocks = static_cast<int64_t>(S) * k_blocks;
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (dn_blocks + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, dn_blocks);
+            for (int64_t blk = start; blk < end; ++blk) {
+                int32_t s = static_cast<int32_t>(blk / k_blocks);
+                int32_t row = static_cast<int32_t>(blk % k_blocks) << 2;
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
+                const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
+                const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
+                const float* v2 = hv2.data() + static_cast<size_t>(s) * nb_m;
+                const float* v3 = hv3.data() + static_cast<size_t>(s) * nb_m;
+                float* ydst = y_buf.data() + static_cast<size_t>(s) * K + row;
+                dot_q2_group64_4rows_avx512(down_q2 + row_off, static_cast<size_t>(nb_m), down_scales_fp16 + sc_off, static_cast<size_t>(g_m), g_m, v0, v1, v2, v3, ydst[0], ydst[1], ydst[2], ydst[3]);
+            }
+        });
+    } else
 #endif
-        }
-    });
+    {
+        const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (down_total + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, down_total);
+            for (int64_t idx = start; idx < end; ++idx) {
+                int32_t s = static_cast<int32_t>(idx / K);
+                int32_t row = static_cast<int32_t>(idx % K);
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
+                const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
+                const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
+                const float* v2 = hv2.data() + static_cast<size_t>(s) * nb_m;
+                const float* v3 = hv3.data() + static_cast<size_t>(s) * nb_m;
+#if EDAMA_HAS_AVX512
+                y_buf[idx] = dot_q2_group64_row_avx512(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
+#elif EDAMA_HAS_AVX2_FMA
+                y_buf[idx] = dot_q2_group64_row_avx2(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
+#else
+                y_buf[idx] = dot_q2_group64_row_scalar(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
+#endif
+            }
+        });
+    }
 
     for (int32_t s = 0; s < S; ++s) {
         const ActivePair ap = pairs[s];
@@ -562,27 +815,58 @@ EDAMA_API void edama_cpu_moe_int4_f32(
     }
 
     std::vector<float> hidden(static_cast<size_t>(S) * M);
-    const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (up_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, up_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / M);
-            int32_t row = static_cast<int32_t>(idx % M);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
-            const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
-#if EDAMA_HAS_AVX2_FMA
-            float u = dot_int4_group64_row_avx2(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
-#else
-            float u = dot_int4_group64_row_scalar(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
+#if EDAMA_HAS_AVX512
+    if ((M & 3) == 0) {
+        const int32_t m_blocks = M >> 2;
+        const int64_t up_blocks = static_cast<int64_t>(S) * m_blocks;
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (up_blocks + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, up_blocks);
+            for (int64_t blk = start; blk < end; ++blk) {
+                int32_t s = static_cast<int32_t>(blk / m_blocks);
+                int32_t row = static_cast<int32_t>(blk % m_blocks) << 2;
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
+                const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
+                float u0, u1, u2, u3;
+                dot_int4_group64_4rows_avx512(up_packed + row_off, static_cast<size_t>(nb_k), up_scales_bf16 + sc_off, static_cast<size_t>(g_k), g_k, v0, v1, u0, u1, u2, u3);
+                float* hdst = hidden.data() + static_cast<size_t>(s) * M + row;
+                hdst[0] = apply_act(u0, is_relu2);
+                hdst[1] = apply_act(u1, is_relu2);
+                hdst[2] = apply_act(u2, is_relu2);
+                hdst[3] = apply_act(u3, is_relu2);
+            }
+        });
+    } else
 #endif
-            hidden[idx] = apply_act(u, is_relu2);
-        }
-    });
+    {
+        const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (up_total + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, up_total);
+            for (int64_t idx = start; idx < end; ++idx) {
+                int32_t s = static_cast<int32_t>(idx / M);
+                int32_t row = static_cast<int32_t>(idx % M);
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
+                const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
+                const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
+#if EDAMA_HAS_AVX512
+                float u = dot_int4_group64_row_avx512(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
+#elif EDAMA_HAS_AVX2_FMA
+                float u = dot_int4_group64_row_avx2(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
+#else
+                float u = dot_int4_group64_row_scalar(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
+#endif
+                hidden[idx] = apply_act(u, is_relu2);
+            }
+        });
+    }
 
     std::vector<float> hv0(static_cast<size_t>(S) * nb_m);
     std::vector<float> hv1(static_cast<size_t>(S) * nb_m);
@@ -601,26 +885,52 @@ EDAMA_API void edama_cpu_moe_int4_f32(
     }
 
     std::vector<float> y_buf(static_cast<size_t>(S) * K);
-    const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (down_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, down_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / K);
-            int32_t row = static_cast<int32_t>(idx % K);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
-            const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
-            const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
-#if EDAMA_HAS_AVX2_FMA
-            y_buf[idx] = dot_int4_group64_row_avx2(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
-#else
-            y_buf[idx] = dot_int4_group64_row_scalar(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
+#if EDAMA_HAS_AVX512
+    if ((K & 3) == 0) {
+        const int32_t k_blocks = K >> 2;
+        const int64_t dn_blocks = static_cast<int64_t>(S) * k_blocks;
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (dn_blocks + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, dn_blocks);
+            for (int64_t blk = start; blk < end; ++blk) {
+                int32_t s = static_cast<int32_t>(blk / k_blocks);
+                int32_t row = static_cast<int32_t>(blk % k_blocks) << 2;
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
+                const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
+                const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
+                float* ydst = y_buf.data() + static_cast<size_t>(s) * K + row;
+                dot_int4_group64_4rows_avx512(down_packed + row_off, static_cast<size_t>(nb_m), down_scales_bf16 + sc_off, static_cast<size_t>(g_m), g_m, v0, v1, ydst[0], ydst[1], ydst[2], ydst[3]);
+            }
+        });
+    } else
 #endif
-        }
-    });
+    {
+        const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
+        global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
+            int64_t chunk = (down_total + total_w - 1) / total_w;
+            int64_t start = static_cast<int64_t>(wid) * chunk;
+            int64_t end = std::min(start + chunk, down_total);
+            for (int64_t idx = start; idx < end; ++idx) {
+                int32_t s = static_cast<int32_t>(idx / K);
+                int32_t row = static_cast<int32_t>(idx % K);
+                const ActivePair ap = pairs[s];
+                const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
+                const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
+                const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
+                const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
+#if EDAMA_HAS_AVX512
+                y_buf[idx] = dot_int4_group64_row_avx512(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
+#elif EDAMA_HAS_AVX2_FMA
+                y_buf[idx] = dot_int4_group64_row_avx2(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
+#else
+                y_buf[idx] = dot_int4_group64_row_scalar(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
+#endif
+            }
+        });
+    }
 
     for (int32_t s = 0; s < S; ++s) {
         const ActivePair ap = pairs[s];
