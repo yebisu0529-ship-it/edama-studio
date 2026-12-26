@@ -18,6 +18,15 @@ import torch.nn.functional as F
 from edama_ft.compact_moe import Int4NemotronHExperts, dequantize_int4_per_group
 from edama_ft.ternary_moe import TernaryNemotronHExperts, dequantize_ternary_q2
 from edama_ft.w4a8_moe import W4A8NemotronHExperts
+from edama_studio.cuda_moe import (
+    cuda_moe_int4_forward,
+    cuda_moe_ternary_forward,
+    cuda_relu2_bf16,
+    cuda_rmsnorm_bf16,
+    cuda_rmsnorm_gated_bf16,
+    cuda_topk_router,
+    load_native_cuda_moe,
+)
 
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parents[1]
@@ -47,6 +56,10 @@ class NativeCpuMoeKernel:
     @property
     def has_avx2_fma(self) -> bool:
         return bool(self.flags & 2)
+
+    @property
+    def has_avx512(self) -> bool:
+        return bool(self.flags & 8)
 
 
 def _bind_symbols(lib: ctypes.CDLL) -> tuple[str, int]:
@@ -82,6 +95,8 @@ def _bind_symbols(lib: ctypes.CDLL) -> tuple[str, int]:
         tags.append("rust-cdylib")
     else:
         tags.append("cpp17")
+    if flags & 8:
+        tags.append("avx512")
     if flags & 2:
         tags.append("avx2+fma")
     if flags & 1:
@@ -129,13 +144,14 @@ def _build_cpp_kernel() -> tuple[Path, str] | None:
     if platform.system().lower() == "windows":
         cl = shutil.which("cl")
         if cl is not None:
-            res = subprocess.run(
-                [cl, "/nologo", "/O2", "/std:c++17", "/arch:AVX2", "/EHsc", "/LD", str(_CSRC_PATH), f"/Fe:{out_path}"],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0 and out_path.is_file():
-                return out_path, "cpp"
+            for arch_flag in ("/arch:AVX512", "/arch:AVX2"):
+                res = subprocess.run(
+                    [cl, "/nologo", "/O2", "/std:c++17", arch_flag, "/EHsc", "/LD", str(_CSRC_PATH), f"/Fe:{out_path}"],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and out_path.is_file():
+                    return out_path, "cpp"
     return None
 
 
@@ -328,6 +344,43 @@ def _pytorch_int4_cpu_fallback(
     return out
 
 
+_PIN_LOCK = threading.Lock()
+_PIN_STAGING: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _stage_to_cpu_pinned(
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    t_dim, k_dim = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+    top_k = int(top_k_index.shape[1])
+    if hidden_states.device.type != "cuda" or t_dim > 32:
+        x_cpu = hidden_states.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        idx_cpu = top_k_index.detach().to(device="cpu", dtype=torch.int32).contiguous()
+        w_cpu = top_k_weights.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        out_cpu = torch.empty((t_dim, k_dim), dtype=torch.float32, device="cpu")
+        return x_cpu, idx_cpu, w_cpu, out_cpu
+
+    key = (t_dim, k_dim, top_k)
+    with _PIN_LOCK:
+        bufs = _PIN_STAGING.get(key)
+        if bufs is None:
+            bufs = (
+                torch.empty((t_dim, k_dim), dtype=torch.float32, device="cpu", pin_memory=True),
+                torch.empty((t_dim, top_k), dtype=torch.int32, device="cpu", pin_memory=True),
+                torch.empty((t_dim, top_k), dtype=torch.float32, device="cpu", pin_memory=True),
+                torch.empty((t_dim, k_dim), dtype=torch.float32, device="cpu", pin_memory=True),
+            )
+            _PIN_STAGING[key] = bufs
+        x_pin, idx_pin, w_pin, out_pin = bufs
+
+    x_pin.copy_(hidden_states.detach(), non_blocking=True)
+    idx_pin.copy_(top_k_index.detach(), non_blocking=True)
+    w_pin.copy_(top_k_weights.detach(), non_blocking=False)
+    return x_pin, idx_pin, w_pin, out_pin
+
+
 def cpu_moe_ternary_forward(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -347,13 +400,9 @@ def cpu_moe_ternary_forward(
     e_dim, m_dim = int(up_q2.shape[0]), int(up_q2.shape[1])
     top_k = int(top_k_index.shape[1])
 
-    x_cpu = hidden_states.detach().to(device="cpu", dtype=torch.float32).contiguous()
-    idx_cpu = top_k_index.detach().to(device="cpu", dtype=torch.int32).contiguous()
-    w_cpu = top_k_weights.detach().to(device="cpu", dtype=torch.float32).contiguous()
-
     kern = load_native_cpu_moe() if kernel is _AUTO_KERNEL else kernel
+    x_cpu, idx_cpu, w_cpu, out_cpu = _stage_to_cpu_pinned(hidden_states, top_k_index, top_k_weights)
     if kern is not None and k_dim % 64 == 0 and m_dim % 64 == 0:
-        out_cpu = torch.empty((t_dim, k_dim), dtype=torch.float32, device="cpu")
         kern.lib.edama_cpu_moe_ternary_f32(
             _ptr_f32(x_cpu),
             _ptr_i32(idx_cpu),
@@ -399,13 +448,9 @@ def cpu_moe_int4_forward(
     e_dim, m_dim = int(up_packed.shape[0]), int(up_packed.shape[1])
     top_k = int(top_k_index.shape[1])
 
-    x_cpu = hidden_states.detach().to(device="cpu", dtype=torch.float32).contiguous()
-    idx_cpu = top_k_index.detach().to(device="cpu", dtype=torch.int32).contiguous()
-    w_cpu = top_k_weights.detach().to(device="cpu", dtype=torch.float32).contiguous()
-
     kern = load_native_cpu_moe() if kernel is _AUTO_KERNEL else kernel
+    x_cpu, idx_cpu, w_cpu, out_cpu = _stage_to_cpu_pinned(hidden_states, top_k_index, top_k_weights)
     if kern is not None and k_dim % 64 == 0 and m_dim % 64 == 0:
-        out_cpu = torch.empty((t_dim, k_dim), dtype=torch.float32, device="cpu")
         kern.lib.edama_cpu_moe_int4_f32(
             _ptr_f32(x_cpu),
             _ptr_i32(idx_cpu),
@@ -436,10 +481,13 @@ def install_hybrid_cpu_moe_patches(
     model: nn.Module,
     num_threads: int | None = None,
     max_cpu_batch_tokens: int = 16,
+    max_cuda_batch_tokens: int = 256,
 ) -> dict[str, Any]:
-    """Route CPU-offloaded MoE inference decode batches through native SIMD kernels."""
+    """Route GPU-resident and CPU-offloaded MoE inference through zero-sync CUDA & SIMD kernels."""
     kernel = load_native_cpu_moe()
+    cuda_kernel = load_native_cuda_moe()
     patched_layers = 0
+    patched_gpu_layers = 0
     gpu_layers = 0
     cpu_layers = 0
     layer_residency: dict[str, str] = {}
@@ -455,6 +503,76 @@ def install_hybrid_cpu_moe_patches(
         if not is_cpu:
             gpu_layers += 1
             layer_residency[name] = "gpu"
+            if cuda_kernel is None:
+                continue
+            if getattr(mod, "_edama_hybrid_patched", False):
+                patched_gpu_layers += 1
+                continue
+            orig_forward = mod.forward
+            mod._edama_orig_forward = orig_forward
+            mod._edama_hybrid_patched = True
+
+            if isinstance(mod, TernaryNemotronHExperts):
+                def _make_gpu_ternary_fwd(experts: TernaryNemotronHExperts, orig_fn):
+                    def _gpu_fwd(hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor):
+                        t_dim = int(hidden_states.shape[0])
+                        training_grad = torch.is_grad_enabled() and hidden_states.requires_grad
+                        if (
+                            not training_grad
+                            and hidden_states.device.type == "cuda"
+                            and experts.up_q2.device.type == "cuda"
+                            and t_dim <= max_cuda_batch_tokens
+                        ):
+                            out = cuda_moe_ternary_forward(
+                                hidden_states,
+                                top_k_index,
+                                top_k_weights,
+                                experts.up_q2,
+                                experts.up_scales,
+                                experts.down_q2,
+                                experts.down_scales,
+                                is_relu2=experts._is_relu2,
+                                kernel=cuda_kernel,
+                            )
+                            if out is not None:
+                                return out
+                        return orig_fn(hidden_states, top_k_index.long(), top_k_weights)
+                    return _gpu_fwd
+                mod.forward = _make_gpu_ternary_fwd(mod, orig_forward)
+            else:
+                is_w4a8_mod = isinstance(mod, W4A8NemotronHExperts)
+                act_str = (str(mod.act_fn) + " " + type(mod.act_fn).__name__).lower()
+                is_relu2_mod = ("relu" in act_str and ("2" in act_str or "squared" in act_str))
+                def _make_gpu_int4_fwd(experts: Int4NemotronHExperts | W4A8NemotronHExperts, orig_fn, w4a8_flag: bool, relu2_flag: bool):
+                    def _gpu_fwd(hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor):
+                        t_dim = int(hidden_states.shape[0])
+                        training_grad = torch.is_grad_enabled() and hidden_states.requires_grad
+                        if (
+                            not training_grad
+                            and hidden_states.device.type == "cuda"
+                            and experts.up_packed.device.type == "cuda"
+                            and experts.g_up == 64
+                            and experts.g_down == 64
+                            and t_dim <= max_cuda_batch_tokens
+                        ):
+                            out = cuda_moe_int4_forward(
+                                hidden_states,
+                                top_k_index,
+                                top_k_weights,
+                                experts.up_packed,
+                                experts.up_scales,
+                                experts.down_packed,
+                                experts.down_scales,
+                                is_relu2=relu2_flag,
+                                is_w4a8=w4a8_flag,
+                                kernel=cuda_kernel,
+                            )
+                            if out is not None:
+                                return out
+                        return orig_fn(hidden_states, top_k_index.long(), top_k_weights)
+                    return _gpu_fwd
+                mod.forward = _make_gpu_int4_fwd(mod, orig_forward, is_w4a8_mod, is_relu2_mod)
+            patched_gpu_layers += 1
             continue
         cpu_layers += 1
         if kernel is not None:
@@ -485,7 +603,7 @@ def install_hybrid_cpu_moe_patches(
                         )
                     )
                     if not use_cpu_kernel:
-                        return orig_fn(hidden_states, top_k_index, top_k_weights)
+                        return orig_fn(hidden_states, top_k_index.long(), top_k_weights)
                     return cpu_moe_ternary_forward(
                         hidden_states,
                         top_k_index,
@@ -516,7 +634,7 @@ def install_hybrid_cpu_moe_patches(
                         )
                     )
                     if not use_cpu_kernel:
-                        return orig_fn(hidden_states, top_k_index, top_k_weights)
+                        return orig_fn(hidden_states, top_k_index.long(), top_k_weights)
                     act_name = (str(experts.act_fn) + " " + type(experts.act_fn).__name__).lower()
                     is_relu2 = ("relu" in act_name and ("2" in act_name or "squared" in act_name))
                     return cpu_moe_int4_forward(
@@ -538,6 +656,137 @@ def install_hybrid_cpu_moe_patches(
 
         patched_layers += 1
 
+    patched_fused_ops = 0
+    if cuda_kernel is not None and cuda_kernel.version >= 300:
+        i32_ok_routers = {
+            id(getattr(m, "gate", None))
+            for m in model.modules()
+            if isinstance(getattr(m, "experts", None), (TernaryNemotronHExperts, Int4NemotronHExperts, W4A8NemotronHExperts))
+        }
+        for mod in model.modules():
+            if getattr(mod, "_edama_hybrid_patched", False):
+                continue
+            cls_name = mod.__class__.__name__
+            if cls_name == "NemotronHRMSNorm":
+                orig_rn = mod.forward
+                mod._edama_orig_forward = orig_rn
+                mod._edama_hybrid_patched = True
+
+                def _make_rn_fwd(m_rn: nn.Module, fb):
+                    eps_v = float(getattr(m_rn, "variance_epsilon", 1e-5))
+
+                    def _rn_fwd(hidden_states: torch.Tensor):
+                        if (
+                            not m_rn.training
+                            and not torch.is_grad_enabled()
+                            and hidden_states.is_cuda
+                            and hidden_states.dtype == torch.bfloat16
+                            and m_rn.weight.dtype == torch.bfloat16
+                        ):
+                            out = cuda_rmsnorm_bf16(hidden_states, m_rn.weight, eps_v, cuda_kernel)
+                            if out is not None:
+                                return out
+                        return fb(hidden_states)
+
+                    return _rn_fwd
+
+                mod.forward = _make_rn_fwd(mod, orig_rn)
+                patched_fused_ops += 1
+            elif cls_name == "NemotronHRMSNormGated":
+                orig_grn = mod.forward
+                mod._edama_orig_forward = orig_grn
+                mod._edama_hybrid_patched = True
+
+                def _make_grn_fwd(m_grn: nn.Module, fb):
+                    eps_v = float(getattr(m_grn, "variance_epsilon", 1e-5))
+                    gs_v = int(getattr(m_grn, "group_size", 512))
+
+                    def _grn_fwd(hidden_states: torch.Tensor, gate: torch.Tensor | None = None):
+                        if (
+                            not m_grn.training
+                            and not torch.is_grad_enabled()
+                            and hidden_states.is_cuda
+                            and hidden_states.dtype == torch.bfloat16
+                            and m_grn.weight.dtype == torch.bfloat16
+                        ):
+                            out = cuda_rmsnorm_gated_bf16(hidden_states, gate, m_grn.weight, gs_v, eps_v, cuda_kernel)
+                            if out is not None:
+                                return out
+                        return fb(hidden_states, gate)
+
+                    return _grn_fwd
+
+                mod.forward = _make_grn_fwd(mod, orig_grn)
+                patched_fused_ops += 1
+            elif cls_name == "NemotronHTopkRouter" and int(getattr(mod, "num_group", 0)) == 1 and int(getattr(mod, "topk_group", 0)) == 1:
+                orig_rt = mod.forward
+                mod._edama_orig_forward = orig_rt
+                mod._edama_hybrid_patched = True
+                allow_i32_idx = id(mod) in i32_ok_routers
+
+                def _make_rt_fwd(m_rt: nn.Module, fb, emit_i32: bool):
+                    tk = int(m_rt.top_k)
+                    np_flag = bool(m_rt.norm_topk_prob)
+                    rsf = float(m_rt.routed_scaling_factor)
+
+                    def _rt_fwd(hidden_states: torch.Tensor):
+                        if (
+                            not m_rt.training
+                            and not torch.is_grad_enabled()
+                            and hidden_states.is_cuda
+                            and m_rt.weight.dtype == torch.float32
+                        ):
+                            res = cuda_topk_router(
+                                hidden_states,
+                                m_rt.weight,
+                                m_rt.e_score_correction_bias,
+                                tk,
+                                np_flag,
+                                rsf,
+                                cuda_kernel,
+                            )
+                            if res is not None:
+                                topk_w, topk_idx = res
+                                return None, topk_w, (topk_idx if emit_i32 else topk_idx.long())
+                        return fb(hidden_states)
+
+                    return _rt_fwd
+
+                mod.forward = _make_rt_fwd(mod, orig_rt, allow_i32_idx)
+                patched_fused_ops += 1
+            elif cls_name == "NemotronHMLP":
+                act_s = (str(getattr(mod, "act_fn", "")) + " " + type(getattr(mod, "act_fn", None)).__name__).lower()
+                if "relu" in act_s and ("2" in act_s or "squared" in act_s):
+                    orig_mlp = mod.forward
+                    mod._edama_orig_forward = orig_mlp
+                    mod._edama_hybrid_patched = True
+
+                    def _make_mlp_fwd(m_mlp: nn.Module, fb):
+                        def _mlp_fwd(x: torch.Tensor):
+                            if not m_mlp.training and not torch.is_grad_enabled() and x.is_cuda and x.dtype == torch.bfloat16:
+                                u = m_mlp.up_proj(x)
+                                a = cuda_relu2_bf16(u, cuda_kernel)
+                                if a is not None:
+                                    return m_mlp.down_proj(a)
+                            return fb(x)
+
+                        return _mlp_fwd
+
+                    mod.forward = _make_mlp_fwd(mod, orig_mlp)
+                    patched_fused_ops += 1
+
+        if hasattr(model, "generate") and not getattr(model, "_edama_fast_gen_patched", False):
+            from edama_studio.fast_decode import fast_generate
+
+            orig_gen = model.generate
+            model._edama_orig_generate = orig_gen
+            model._edama_fast_gen_patched = True
+
+            def _wrapped_generate(*g_args, **g_kwargs):
+                return fast_generate(model, orig_gen, *g_args, **g_kwargs)
+
+            model.generate = _wrapped_generate
+
     if kernel is not None:
         backend_label = kernel.backend_name
     elif torch.cuda.is_available():
@@ -548,18 +797,31 @@ def install_hybrid_cpu_moe_patches(
     return {
         "backend": backend_label,
         "kernel_path": str(kernel.path) if kernel is not None else None,
+        "gpu_backend": f"cuda_fused_v{cuda_kernel.version}" if cuda_kernel is not None else "pytorch_fallback",
+        "gpu_kernel_path": str(cuda_kernel.path) if cuda_kernel is not None else None,
+        "has_avx512": bool(kernel.has_avx512) if kernel is not None else False,
         "has_avx2_fma": bool(kernel.has_avx2_fma) if kernel is not None else False,
         "has_multithread": bool(kernel.has_openmp_or_pool) if kernel is not None else False,
         "max_cpu_batch_tokens": max_cpu_batch_tokens,
+        "max_cuda_batch_tokens": max_cuda_batch_tokens,
         "gpu_moe_layers": gpu_layers,
         "cpu_moe_layers": cpu_layers,
+        "patched_gpu_layers": patched_gpu_layers,
         "patched_cpu_layers": patched_layers,
+        "patched_fused_ops": patched_fused_ops,
+        "fast_cuda_graph_decode": bool(cuda_kernel is not None and cuda_kernel.version >= 300),
         "layer_residency": layer_residency,
     }
 
 
 def remove_hybrid_cpu_moe_patches(model: nn.Module) -> None:
+    if getattr(model, "_edama_fast_gen_patched", False) and hasattr(model, "_edama_orig_generate"):
+        model.generate = model._edama_orig_generate
+        delattr(model, "_edama_orig_generate")
+        model._edama_fast_gen_patched = False
     for mod in model.modules():
+        if hasattr(mod, "_edama_static_runner"):
+            delattr(mod, "_edama_static_runner")
         if getattr(mod, "_edama_hybrid_patched", False) and hasattr(mod, "_edama_orig_forward"):
             mod.forward = mod._edama_orig_forward
             delattr(mod, "_edama_orig_forward")

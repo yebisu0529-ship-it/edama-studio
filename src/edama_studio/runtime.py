@@ -170,9 +170,41 @@ class RuntimeManager:
             self.last_error = None
             return self.get_status()
 
+    def _invalidate_decode_graphs(self) -> None:
+        for obj in (self.model, self.base_model_ref):
+            if obj is None:
+                continue
+            try:
+                from edama_ft.engram import _unwrap_backbone
+
+                bb = _unwrap_backbone(obj)
+                if hasattr(bb, "_edama_static_runner"):
+                    delattr(bb, "_edama_static_runner")
+            except Exception:
+                pass
+
+    def _resolve_engram_offload(self, requested: bool | None) -> bool:
+        import os
+
+        env_ov = os.environ.get("EDAMA_ENGRAM_OFFLOAD", "").strip().lower()
+        if env_ov in ("1", "true", "yes"):
+            return True
+        if env_ov in ("0", "false", "no"):
+            return False
+        if requested is False:
+            return False
+        if torch.cuda.is_available() and self.base_model_ref is not None:
+            first_p = next(self.base_model_ref.parameters(), None)
+            if first_p is not None and first_p.device.type == "cuda":
+                free_gib = torch.cuda.mem_get_info(first_p.device)[0] / (1024**3)
+                if free_gib >= 2.4:
+                    return False
+        return True if requested is None else bool(requested)
+
     def unload_model(self) -> dict[str, Any]:
         with self._lock:
             self.abort_event.set()
+            self._invalidate_decode_graphs()
             if self.model is not None:
                 try:
                     detach_looped_lora(self.model)
@@ -315,7 +347,10 @@ class RuntimeManager:
         with self._lock:
             if self.base_model_ref is None:
                 raise RuntimeError("モデルが読み込まれていません。")
-            use_offload = self.engram_cpu_offload if engram_cpu_offload is None else bool(engram_cpu_offload)
+            self._invalidate_decode_graphs()
+            use_offload = self._resolve_engram_offload(
+                self.engram_cpu_offload if engram_cpu_offload is None else bool(engram_cpu_offload)
+            )
 
             if self.model is not None and self.model is not self.base_model_ref:
                 detach_looped_lora(self.model)
@@ -335,6 +370,22 @@ class RuntimeManager:
                 self.model = load_lora_adapter(self.base_model_ref, p, is_trainable=False)
                 self.model.eval()
                 self.lora_path = str(p)
+                if (
+                    self.model is not self.base_model_ref
+                    and hasattr(self.model, "generate")
+                    and not getattr(self.model, "_edama_fast_gen_patched", False)
+                ):
+                    from edama_studio.fast_decode import fast_generate
+
+                    orig_pgen = self.model.generate
+                    self.model._edama_orig_generate = orig_pgen
+                    self.model._edama_fast_gen_patched = True
+                    m_ref = self.model
+
+                    def _pgen(*ga, **gkw):
+                        return fast_generate(m_ref, orig_pgen, *ga, **gkw)
+
+                    self.model.generate = _pgen
             else:
                 self.model = self.base_model_ref
                 self.model.eval()
@@ -424,6 +475,7 @@ class RuntimeManager:
                 sidecar.eval()
                 self.sidecar = sidecar
                 self.engram_path = str(out_dir)
+                self._invalidate_decode_graphs()
                 self.prefix_cache.invalidate()
                 self._layer_map = self._compute_layer_map()
                 self.state = RuntimeState.READY

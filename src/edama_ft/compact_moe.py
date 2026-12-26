@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import shutil
 import struct
 from pathlib import Path
 from typing import Any
@@ -83,6 +85,24 @@ def effective_group_size(in_dim: int, group_size: int = 64) -> int:
             f"Cannot pack INT4 symmetrically for in_dim={in_dim} with group_size={group_size} (gcd={g})."
         )
     return g
+
+
+def quantize_int4_batch_per_group(
+    weight_3d: torch.Tensor,
+    group_size: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if weight_3d.ndim != 3:
+        raise ValueError(f"Expected 3D expert batch, got shape {tuple(weight_3d.shape)}")
+    batch_e, out_dim, in_dim = weight_3d.shape
+    g = effective_group_size(in_dim, group_size)
+    n_groups = in_dim // g
+    w = weight_3d.float().reshape(batch_e, out_dim, n_groups, g)
+    amax = w.abs().amax(dim=-1)
+    scale = (amax / 7.0).clamp(min=1e-8)
+    q = torch.round(w / scale.unsqueeze(-1)).clamp(-8, 7).to(torch.int16) + 8
+    u = q.to(torch.uint8)
+    packed = (u[..., 0::2] | (u[..., 1::2] << 4)).contiguous()
+    return packed, scale.to(torch.bfloat16).contiguous()
 
 
 def quantize_int4_per_group(
@@ -227,6 +247,30 @@ class Int4NemotronHExperts(nn.Module):
         else:
             raise ValueError(f"Unsupported expert projection name: {proj_name!r}")
 
+    @torch.no_grad()
+    def load_expert_batch(
+        self,
+        expert_indices: list[int],
+        proj_name: str,
+        weights_3d: torch.Tensor,
+        quant_device: torch.device,
+    ) -> None:
+        packed, scale = quantize_int4_batch_per_group(
+            weights_3d.to(device=quant_device, dtype=torch.float32),
+            group_size=self.group_size,
+        )
+        dst_p = self.up_packed if proj_name == "up_proj" else self.down_packed
+        dst_s = self.up_scales if proj_name == "up_proj" else self.down_scales
+        if len(expert_indices) == dst_p.shape[0] and expert_indices == list(range(dst_p.shape[0])):
+            dst_p.copy_(packed)
+            dst_s.copy_(scale)
+        else:
+            packed_dev = packed.to(dst_p.device)
+            scale_dev = scale.to(dst_s.device)
+            for i, e_idx in enumerate(expert_indices):
+                dst_p[e_idx].copy_(packed_dev[i])
+                dst_s[e_idx].copy_(scale_dev[i])
+
     def storage_bytes(self) -> int:
         return sum(
             t.numel() * t.element_size()
@@ -340,6 +384,156 @@ def _estimate_non_expert_bytes(model: nn.Module) -> int:
     return total
 
 
+_INT4_CACHE_DIRNAME = ".edama_int4_g64_cache"
+_INT4_CACHE_FORMAT = "edama_compact_int4_cache_v1"
+_DTYPE_TO_CODE = {torch.uint8: "U8", torch.bfloat16: "BF16", torch.float32: "F32", torch.float16: "F16"}
+_CODE_TO_DTYPE = {v: k for k, v in _DTYPE_TO_CODE.items()}
+
+
+def _shard_fingerprint(shards: list[Path], group_size: int) -> dict[str, Any]:
+    return {
+        "format": _INT4_CACHE_FORMAT,
+        "group_size": int(group_size),
+        "shards": [
+            {"name": s.name, "size": int(s.stat().st_size), "mtime_ns": int(s.stat().st_mtime_ns)}
+            for s in shards
+        ],
+    }
+
+
+def _try_load_int4_cache(
+    model: nn.Module,
+    experts_by_layer: dict[int, Int4NemotronHExperts],
+    loaded_slots: dict[int, set[tuple[int, str]]],
+    model_dir: Path,
+    shards: list[Path],
+    group_size: int,
+    target_dev: torch.device,
+) -> bool:
+    if os.environ.get("EDAMA_INT4_CACHE", "1").strip() == "0":
+        return False
+    cdir = model_dir / _INT4_CACHE_DIRNAME
+    mpath = cdir / "manifest.json"
+    bpath = cdir / "weights.bin"
+    if not mpath.is_file() or not bpath.is_file():
+        return False
+    try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        if manifest.get("fingerprint") != _shard_fingerprint(shards, group_size):
+            return False
+        entries = manifest.get("entries", [])
+        if not entries or int(manifest.get("total_bytes", -1)) != int(bpath.stat().st_size):
+            return False
+        num_e = int(model.config.n_routed_experts)
+        with bpath.open("rb", buffering=32 * 1024 * 1024) as fh:
+            for ent in entries:
+                nbytes = int(ent["nbytes"])
+                dt = _CODE_TO_DTYPE[ent["dtype"]]
+                shape = tuple(int(d) for d in ent["shape"])
+                buf = bytearray(nbytes) if nbytes > 0 else b""
+                if nbytes > 0:
+                    view = memoryview(buf)
+                    got = 0
+                    while got < nbytes:
+                        r = fh.readinto(view[got:])
+                        if not r:
+                            return False
+                        got += r
+                    cpu_t = torch.frombuffer(buf, dtype=dt).reshape(shape)
+                else:
+                    cpu_t = torch.empty(shape, dtype=dt)
+
+                if ent["kind"] == "expert":
+                    l_idx = int(ent["layer"])
+                    attr = str(ent["attr"])
+                    getattr(experts_by_layer[l_idx], attr).copy_(cpu_t, non_blocking=True)
+                    if attr == "up_packed":
+                        for e_i in range(num_e):
+                            loaded_slots[l_idx].add((e_i, "up_proj"))
+                    elif attr == "down_packed":
+                        for e_i in range(num_e):
+                            loaded_slots[l_idx].add((e_i, "down_proj"))
+                else:
+                    _set_nested_tensor(model, str(ent["key"]), cpu_t, target_dev)
+        if target_dev.type == "cuda":
+            torch.cuda.synchronize(target_dev)
+        print(f"[compact-moe] fast-loaded prequantized INT4 cache from {cdir}", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[compact-moe] INT4 cache load skipped ({exc}); falling back to shard streaming", flush=True)
+        return False
+
+
+def _try_save_int4_cache(
+    model: nn.Module,
+    experts_by_layer: dict[int, Int4NemotronHExperts],
+    non_expert_keys: list[str],
+    model_dir: Path,
+    shards: list[Path],
+    group_size: int,
+) -> None:
+    if os.environ.get("EDAMA_INT4_CACHE", "1").strip() == "0":
+        return
+    try:
+        if shutil.disk_usage(model_dir).free < 24 * (1024**3):
+            return
+        cdir = model_dir / _INT4_CACHE_DIRNAME
+        cdir.mkdir(parents=True, exist_ok=True)
+        tmp_bin = cdir / f".tmp_weights_{os.getpid()}.bin"
+        entries: list[dict[str, Any]] = []
+        offset = 0
+        with tmp_bin.open("wb", buffering=32 * 1024 * 1024) as fh:
+            for key in non_expert_keys:
+                parent: Any = model
+                parts = key.split(".")
+                for p in parts[:-1]:
+                    parent = getattr(parent, p)
+                t = getattr(parent, parts[-1]).detach().cpu().contiguous()
+                raw = memoryview(t.view(torch.uint8).reshape(-1).numpy())
+                nbytes = int(raw.nbytes)
+                fh.write(raw)
+                entries.append({
+                    "kind": "dense",
+                    "key": key,
+                    "dtype": _DTYPE_TO_CODE[t.dtype],
+                    "shape": list(t.shape),
+                    "offset": offset,
+                    "nbytes": nbytes,
+                })
+                offset += nbytes
+            for l_idx in sorted(experts_by_layer.keys()):
+                ex = experts_by_layer[l_idx]
+                for attr in ("up_packed", "up_scales", "down_packed", "down_scales"):
+                    t = getattr(ex, attr).detach().cpu().contiguous()
+                    raw = memoryview(t.view(torch.uint8).reshape(-1).numpy())
+                    nbytes = int(raw.nbytes)
+                    fh.write(raw)
+                    entries.append({
+                        "kind": "expert",
+                        "layer": l_idx,
+                        "attr": attr,
+                        "dtype": _DTYPE_TO_CODE[t.dtype],
+                        "shape": list(t.shape),
+                        "offset": offset,
+                        "nbytes": nbytes,
+                    })
+                    offset += nbytes
+        manifest = {
+            "fingerprint": _shard_fingerprint(shards, group_size),
+            "total_bytes": offset,
+            "entries": entries,
+        }
+        bpath = cdir / "weights.bin"
+        mpath = cdir / "manifest.json"
+        tmp_m = cdir / f".tmp_manifest_{os.getpid()}.json"
+        tmp_m.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        os.replace(tmp_bin, bpath)
+        os.replace(tmp_m, mpath)
+        print(f"[compact-moe] saved fast INT4 binary cache ({offset / (1024**3):.2f} GiB) -> {cdir}", flush=True)
+    except Exception as exc:
+        print(f"[compact-moe] INT4 cache save skipped: {exc}", flush=True)
+
+
 def _apply_hub_kernels_if_cuda(target_dev: torch.device) -> dict[str, str]:
     import sys
 
@@ -451,35 +645,66 @@ def load_compact_edama_model(
         loaded_slots[layer_idx] = set()
 
     shards = _list_checkpoint_shards(model_dir)
-    for shard_idx, shard_path in enumerate(shards, start=1):
-        for raw_key, raw_tensor in _iter_safetensors_sequential(shard_path):
-            norm_key = "model." + raw_key[len("backbone.") :] if raw_key.startswith("backbone.") else raw_key
-            m_single = EXPERT_SINGLE_RE.match(norm_key)
-            if m_single:
-                l_idx = int(m_single.group("layer"))
-                e_idx = int(m_single.group("expert"))
-                proj = m_single.group("proj")
-                if l_idx in experts_by_layer:
-                    experts_by_layer[l_idx].load_expert_weight(e_idx, proj, raw_tensor, quant_dev)
-                    loaded_slots[l_idx].add((e_idx, proj))
+    cache_hit = _try_load_int4_cache(
+        model, experts_by_layer, loaded_slots, model_dir, shards, group_size, target_dev
+    )
+    if not cache_hit:
+        non_expert_keys: list[str] = []
+        pending_single: dict[tuple[int, str], list[tuple[int, torch.Tensor]]] = {}
+
+        def _flush_pending(lp_key: tuple[int, str]) -> None:
+            items = pending_single.get(lp_key)
+            if not items:
+                return
+            l_i, pr_name = lp_key
+            e_ids = [x[0] for x in items]
+            stacked = torch.stack([x[1] for x in items], dim=0)
+            experts_by_layer[l_i].load_expert_batch(e_ids, pr_name, stacked, quant_dev)
+            for e_i in e_ids:
+                loaded_slots[l_i].add((e_i, pr_name))
+            items.clear()
+
+        for shard_idx, shard_path in enumerate(shards, start=1):
+            for raw_key, raw_tensor in _iter_safetensors_sequential(shard_path):
+                norm_key = "model." + raw_key[len("backbone.") :] if raw_key.startswith("backbone.") else raw_key
+                m_single = EXPERT_SINGLE_RE.match(norm_key)
+                if m_single:
+                    l_idx = int(m_single.group("layer"))
+                    e_idx = int(m_single.group("expert"))
+                    proj = m_single.group("proj")
+                    if l_idx in experts_by_layer:
+                        lp = (l_idx, proj)
+                        lst = pending_single.setdefault(lp, [])
+                        lst.append((e_idx, raw_tensor))
+                        if len(lst) >= 32:
+                            _flush_pending(lp)
+                    del raw_tensor
+                    continue
+                m_packed = EXPERT_PACKED_RE.match(norm_key)
+                if m_packed:
+                    l_idx = int(m_packed.group("layer"))
+                    proj = m_packed.group("proj")
+                    if l_idx in experts_by_layer:
+                        total_e = int(raw_tensor.shape[0])
+                        for s0 in range(0, total_e, 32):
+                            s1 = min(s0 + 32, total_e)
+                            e_ids = list(range(s0, s1))
+                            experts_by_layer[l_idx].load_expert_batch(e_ids, proj, raw_tensor[s0:s1], quant_dev)
+                            for e_i in e_ids:
+                                loaded_slots[l_idx].add((e_i, proj))
+                    del raw_tensor
+                    continue
+                _set_nested_tensor(model, norm_key, raw_tensor, target_dev)
+                non_expert_keys.append(norm_key)
                 del raw_tensor
-                continue
-            m_packed = EXPERT_PACKED_RE.match(norm_key)
-            if m_packed:
-                l_idx = int(m_packed.group("layer"))
-                proj = m_packed.group("proj")
-                if l_idx in experts_by_layer:
-                    for e_idx in range(raw_tensor.shape[0]):
-                        experts_by_layer[l_idx].load_expert_weight(e_idx, proj, raw_tensor[e_idx], quant_dev)
-                        loaded_slots[l_idx].add((e_idx, proj))
-                del raw_tensor
-                continue
-            _set_nested_tensor(model, norm_key, raw_tensor, target_dev)
-            del raw_tensor
-        if target_dev.type == "cuda":
-            torch.cuda.empty_cache()
-        if len(shards) > 1:
-            print(f"[compact-moe] streamed shard {shard_idx}/{len(shards)}: {shard_path.name}", flush=True)
+            for lp in list(pending_single.keys()):
+                _flush_pending(lp)
+            if target_dev.type == "cuda":
+                torch.cuda.empty_cache()
+            if len(shards) > 1:
+                print(f"[compact-moe] streamed shard {shard_idx}/{len(shards)}: {shard_path.name}", flush=True)
+
+        _try_save_int4_cache(model, experts_by_layer, non_expert_keys, model_dir, shards, group_size)
 
     if config.tie_word_embeddings and model.lm_head.weight.is_meta:
         model.tie_weights()
@@ -508,6 +733,7 @@ def load_compact_edama_model(
         "gpu_moe_layers": len(gpu_moe_set) if target_dev.type == "cuda" else 0,
         "cpu_moe_layers": len(moe_layer_ids) - (len(gpu_moe_set) if target_dev.type == "cuda" else 0),
         "total_moe_layers": len(moe_layer_ids),
+        "loaded_from_int4_cache": bool(cache_hit),
     }
     model._compact_moe_info = info
     extra = (
