@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
 from collections.abc import Mapping
 from typing import Any
 
@@ -19,15 +20,17 @@ from transformers.generation.logits_process import (
 )
 
 from edama_ft.engram import (
+    _SESSION_ATTN_WINDOW,
     EdamaEngramLayer,
     EdamaEngramSidecar,
     _unwrap_backbone,
     get_attached_engram_sidecar,
-    has_active_engram_attention,
 )
 from edama_ft.looped_lora import get_looped_lora_controller
 
 _RUNNER_ATTR = "_edama_static_runner"
+_SIDECAR_RUNNER_ATTR = "_edama_sidecar_runner"
+_KNOWN_SIDECARS_ATTR = "_edama_known_sidecars"
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV = frozenset({"0", "false", "no", "off"})
 _SUPPORTED_GENERATE_KWARGS = frozenset(
@@ -117,12 +120,24 @@ def invalidate_static_runner(model: nn.Module | None) -> bool:
         if _RUNNER_ATTR in backbone.__dict__:
             backbone.__dict__.pop(_RUNNER_ATTR, None)
             cleared = True
+        known = backbone.__dict__.pop(_KNOWN_SIDECARS_ATTR, None)
+        if known is not None:
+            for sc in list(known):
+                if _SIDECAR_RUNNER_ATTR in sc.__dict__:
+                    sc.__dict__.pop(_SIDECAR_RUNNER_ATTR, None)
+                    cleared = True
     except ValueError:
         pass
     for mod in model.modules():
         if _RUNNER_ATTR in mod.__dict__:
             mod.__dict__.pop(_RUNNER_ATTR, None)
             cleared = True
+        known_mod = mod.__dict__.pop(_KNOWN_SIDECARS_ATTR, None)
+        if known_mod is not None:
+            for sc in list(known_mod):
+                if _SIDECAR_RUNNER_ATTR in sc.__dict__:
+                    sc.__dict__.pop(_SIDECAR_RUNNER_ATTR, None)
+                    cleared = True
     return cleared
 
 
@@ -165,10 +180,25 @@ def _adapter_signature(model: nn.Module, backbone: nn.Module, sidecar: EdamaEngr
                 int(lid),
                 el.key_proj.weight.data_ptr(),
                 int(el.key_proj.weight._version),
+                el.value_proj.weight.data_ptr(),
+                int(el.value_proj.weight._version),
+                el.uni_proj.weight.data_ptr(),
+                int(el.uni_proj.weight._version),
+                el.short_conv.conv.weight.data_ptr(),
+                int(el.short_conv.conv.weight._version),
+                el.multi_head_embedding.embedding.weight.data_ptr(),
+                int(el.multi_head_embedding.embedding.weight._version),
+                el.uni_embed.weight.data_ptr(),
+                int(el.uni_embed.weight._version),
                 el.output_scale.data_ptr(),
+                int(el.output_scale._version),
                 float(el.output_scale.detach().item()),
+                el.attn_scale.data_ptr(),
+                int(el.attn_scale._version),
+                float(el.attn_scale.detach().item()),
+                bool(float(el.attn_scale.detach().abs().item()) > 0.0) or (int(lid) in sidecar._session.mem_keys),
             )
-            for lid, el in sidecar.layers.items()
+            for lid, el in sorted(sidecar.layers.items(), key=lambda kv: int(kv[0]))
         )
         eng_sig = (
             id(sidecar),
@@ -470,8 +500,6 @@ def explain_fast_generate_eligibility(model: nn.Module, kwargs: Mapping[str, Any
     if sidecar is not None:
         if sidecar.training:
             return "sidecar_training"
-        if has_active_engram_attention(sidecar):
-            return "active_engram_attention"
         for el in sidecar.layers.values():
             if el.key_proj.weight.dtype != torch.bfloat16 or el.value_proj.weight.dtype != torch.bfloat16:
                 return "incompatible_sidecar_dtype"
@@ -502,10 +530,10 @@ class StaticCudaGraphRunner:
         kernel: Any,
         max_cache_len: int,
     ) -> None:
-        self.model = model
-        self.backbone = backbone
-        self.lm_head = lm_head
-        self.sidecar = sidecar
+        self._model_ref = weakref.ref(model)
+        self._backbone_ref = weakref.ref(backbone)
+        self._lm_head_ref = weakref.ref(lm_head)
+        self._sidecar_ref = weakref.ref(sidecar) if sidecar is not None else None
         self.cuda_moe = cuda_moe
         self.kernel = kernel
         self.dev = lm_head.weight.device
@@ -604,17 +632,24 @@ class StaticCudaGraphRunner:
 
         self.cur_pos_i32 = torch.zeros((1,), dtype=torch.int32, device=self.dev)
 
-        self.engram_layers: dict[int, EdamaEngramLayer] = {}
+        self.engram_layer_ids: tuple[int, ...] = ()
+        self._engram_layer_set: frozenset[int] = frozenset()
         self.eng_prev_comp: dict[int, torch.Tensor] = {}
         self.eng_conv: dict[int, torch.Tensor] = {}
+        self.eng_attn_active: dict[int, bool] = {}
+        self.eng_k: dict[int, torch.Tensor] = {}
+        self.eng_v: dict[int, torch.Tensor] = {}
+        self.eng_base_pos_i32: dict[int, torch.Tensor] = {}
+        self._eng_base_pos_host: dict[int, int] = {}
         self.eng_cpu_embeds_1: dict[int, torch.Tensor] = {}
         self.eng_cpu_prev_comp: dict[int, torch.Tensor] = {}
 
         if sidecar is not None:
+            lids: list[int] = []
             for lid_str, el in sidecar.layers.items():
                 lid = int(lid_str)
+                lids.append(lid)
                 el._ensure_device(self.dev)
-                self.engram_layers[lid] = el
                 pad_k = el.hasher.max_ngram_size - 1
                 pad_conv = el.short_conv.pad_len
                 engram_dim = int(el.key_proj.in_features)
@@ -625,17 +660,56 @@ class StaticCudaGraphRunner:
                     device=self.dev,
                 )
                 self.eng_conv[lid] = torch.zeros((1, self.hidden_size, pad_conv), dtype=torch.bfloat16, device=self.dev)
+                attn_on = bool(float(el.attn_scale.detach().abs().item()) > 0.0) or (lid in sidecar._session.mem_keys)
+                self.eng_attn_active[lid] = attn_on
+                if attn_on:
+                    target_dt = el.key_proj.weight.dtype
+                    self.eng_k[lid] = torch.zeros((self.max_cache_len, self.hidden_size), dtype=target_dt, device=self.dev)
+                    self.eng_v[lid] = torch.zeros((self.max_cache_len, self.hidden_size), dtype=target_dt, device=self.dev)
+                    self.eng_base_pos_i32[lid] = torch.zeros((1,), dtype=torch.int32, device=self.dev)
+                    self._eng_base_pos_host[lid] = 0
                 if el.multi_head_embedding.cpu_offload:
                     self.eng_cpu_embeds_1[lid] = torch.zeros((1, 1, engram_dim), dtype=torch.bfloat16, device=self.dev)
                     self.eng_cpu_prev_comp[lid] = torch.full((1, pad_k), el.hasher.compressed_pad_id, dtype=torch.long)
+            self.engram_layer_ids = tuple(lids)
+            self._engram_layer_set = frozenset(lids)
 
+        self.pos_arange_i32 = (
+            torch.arange(self.max_cache_len, dtype=torch.int32, device=self.dev)
+            if any(self.eng_attn_active.values())
+            else torch.zeros((0,), dtype=torch.int32, device=self.dev)
+        )
         self.static_ids_1 = torch.zeros((1, 1), dtype=torch.long, device=self.dev)
         self.graph_1: torch.cuda.CUDAGraph | None = None
         self.graph_out_1: torch.Tensor | None = None
         self._capture_graphs()
 
+    @property
+    def backbone(self) -> nn.Module:
+        bb = self._backbone_ref()
+        if bb is None:
+            raise RuntimeError("Backbone was released before StaticCudaGraphRunner step")
+        return bb
+
+    @property
+    def lm_head(self) -> nn.Linear:
+        lh = self._lm_head_ref()
+        if lh is None:
+            raise RuntimeError("LM head was released before StaticCudaGraphRunner step")
+        return lh
+
+    @property
+    def sidecar(self) -> EdamaEngramSidecar | None:
+        return self._sidecar_ref() if self._sidecar_ref is not None else None
+
+    def _get_engram_layer(self, lid: int) -> EdamaEngramLayer:
+        sc = self.sidecar
+        if sc is None:
+            raise RuntimeError("Engram sidecar was released before StaticCudaGraphRunner step")
+        return sc.layers[str(lid)]
+
     def _engram_forward_static(self, lid: int, h: torch.Tensor, raw_ids: torch.Tensor) -> torch.Tensor:
-        el = self.engram_layers[lid]
+        el = self._get_engram_layer(lid)
         t_dim = int(raw_ids.shape[1])
         pad_k = el.hasher.max_ngram_size - 1
         pad_conv = el.short_conv.pad_len
@@ -693,13 +767,33 @@ class StaticCudaGraphRunner:
             self.eng_conv[lid].copy_(padded[:, :, -pad_conv:])
         conv_out = el.short_conv.act(el.short_conv.conv(padded)).transpose(1, 2).contiguous()
         delta = (gated_val + conv_out) * el.output_scale.to(target_dtype)
+
+        if self.eng_attn_active.get(lid, False):
+            ek = self.eng_k[lid]
+            ev = self.eng_v[lid]
+            pos_idx = self.cur_pos_i32.to(torch.long)
+            ek.index_copy_(0, pos_idx, normed_key.squeeze(0))
+            ev.index_copy_(0, pos_idx, raw_val.squeeze(0))
+            n_heads = el.num_attn_heads
+            head_dim = self.hidden_size // n_heads
+            win_start = torch.maximum(self.eng_base_pos_i32[lid], self.cur_pos_i32 + (1 - _SESSION_ATTN_WINDOW))
+            valid = (self.pos_arange_i32 >= win_start) & (self.pos_arange_i32 <= self.cur_pos_i32)
+            q_h = normed_query.view(1, n_heads, head_dim).transpose(0, 1).float() * (1.0 / math.sqrt(head_dim))
+            k_h = ek.view(self.max_cache_len, n_heads, head_dim).permute(1, 2, 0).float()
+            scores = torch.bmm(q_h, k_h).masked_fill(~valid.view(1, 1, -1), float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            v_h = ev.view(self.max_cache_len, n_heads, head_dim).transpose(0, 1).float()
+            attn_out = torch.bmm(probs, v_h).transpose(0, 1).reshape(1, 1, self.hidden_size).to(dtype=target_dtype)
+            delta = delta + attn_out * el.attn_scale.to(target_dtype)
+
         return h + delta.to(dtype=h.dtype)
 
     def _run_layer_range(self, h: torch.Tensor, raw_ids: torch.Tensor, start_l: int, end_l: int) -> torch.Tensor:
+        backbone = self.backbone
         for l_idx in range(start_l, end_l):
-            if l_idx in self.engram_layers:
+            if l_idx in self._engram_layer_set:
                 h = self._engram_forward_static(l_idx, h, raw_ids)
-            blk = self.backbone.layers[l_idx]
+            blk = backbone.layers[l_idx]
             bt = self.block_types[l_idx]
             if bt == "linear_attention":
                 ms = self.mamba_slot[l_idx]
@@ -806,9 +900,11 @@ class StaticCudaGraphRunner:
             self.all_attn_k[aslot, :slen].copy_(k_src.to(dtype=torch.bfloat16))
             self.all_attn_v[aslot, :slen].copy_(v_src.to(dtype=torch.bfloat16))
 
-        if self.sidecar is not None:
-            sess = self.sidecar._session
-            for lid, el in self.engram_layers.items():
+        sc = self.sidecar
+        if sc is not None:
+            sess = sc._session
+            for lid in self.engram_layer_ids:
+                el = self._get_engram_layer(lid)
                 pc = sess.prev_compressed.get(lid)
                 if pc is not None:
                     self.eng_prev_comp[lid].copy_(pc.to(self.dev))
@@ -823,34 +919,60 @@ class StaticCudaGraphRunner:
                     self.eng_conv[lid].copy_(cv.to(device=self.dev, dtype=torch.bfloat16))
                 else:
                     self.eng_conv[lid].zero_()
-            self.sidecar._current_ids = None
+                if self.eng_attn_active.get(lid, False):
+                    mk = sess.mem_keys.get(lid)
+                    mv = sess.mem_values.get(lid)
+                    if mk is not None and mv is not None and int(mk.shape[1]) > 0:
+                        slen = min(int(mk.shape[1]), int(prompt_len), _SESSION_ATTN_WINDOW)
+                        base_p = int(prompt_len) - slen
+                        self._eng_base_pos_host[lid] = base_p
+                        self.eng_base_pos_i32[lid].fill_(base_p)
+                        self.eng_k[lid][base_p : int(prompt_len)].copy_(
+                            mk[0, -slen:].to(device=self.dev, dtype=self.eng_k[lid].dtype)
+                        )
+                        self.eng_v[lid][base_p : int(prompt_len)].copy_(
+                            mv[0, -slen:].to(device=self.dev, dtype=self.eng_v[lid].dtype)
+                        )
+                    else:
+                        self._eng_base_pos_host[lid] = int(prompt_len)
+                        self.eng_base_pos_i32[lid].fill_(int(prompt_len))
+            sc._current_ids = None
 
     def sync_to_sidecar_session(self) -> None:
-        if self.sidecar is None:
+        sc = self.sidecar
+        if sc is None:
             return
-        sess = self.sidecar._session
-        for lid in self.engram_layers:
+        sess = sc._session
+        end_pos = int(self.cur_pos_i32.item())
+        for lid in self.engram_layer_ids:
             if lid in self.eng_cpu_prev_comp:
                 sess.prev_compressed[lid] = self.eng_cpu_prev_comp[lid].detach().clone()
             else:
                 sess.prev_compressed[lid] = self.eng_prev_comp[lid].detach().clone()
             sess.conv_states[lid] = self.eng_conv[lid].detach().clone()
-        self.sidecar._current_ids = None
+            if self.eng_attn_active.get(lid, False):
+                base_p = self._eng_base_pos_host.get(lid, 0)
+                keep_start = max(base_p, end_pos - _SESSION_ATTN_WINDOW)
+                if end_pos > keep_start:
+                    sess.mem_keys[lid] = self.eng_k[lid][keep_start:end_pos].unsqueeze(0).detach().clone()
+                    sess.mem_values[lid] = self.eng_v[lid][keep_start:end_pos].unsqueeze(0).detach().clone()
+        sc._current_ids = None
 
     def _prepare_cpu_offload_engram(self, tok_id: int) -> None:
         if not self.eng_cpu_embeds_1:
             return
         raw_cpu = torch.tensor([[tok_id]], dtype=torch.long)
         for lid, dst_gpu in self.eng_cpu_embeds_1.items():
-            el = self.engram_layers[lid]
+            el = self._get_engram_layer(lid)
             embeds, _, new_prev = el.compute_embeddings(raw_cpu, prev_compressed=self.eng_cpu_prev_comp[lid])
             if new_prev.numel() > 0:
                 self.eng_cpu_prev_comp[lid].copy_(new_prev.to("cpu"))
             dst_gpu.copy_(embeds.to(device=self.dev, dtype=torch.bfloat16), non_blocking=self.dev.type == "cuda")
 
     def step_t1(self, tok_id: int) -> torch.Tensor:
-        if self.sidecar is not None:
-            self.sidecar._current_ids = None
+        sc = self.sidecar
+        if sc is not None:
+            sc._current_ids = None
         self._prepare_cpu_offload_engram(tok_id)
         self.static_ids_1.fill_(tok_id)
         if self.graph_1 is not None:
@@ -882,12 +1004,27 @@ def _get_or_create_runner(
     cached = backbone.__dict__.get(_RUNNER_ATTR)
     if cached is not None and cached[0] == sig and cached[1].max_cache_len >= needed_len:
         return cached[1]
+    if sidecar is not None:
+        sc_cached = sidecar.__dict__.get(_SIDECAR_RUNNER_ATTR)
+        if sc_cached is not None and sc_cached[0] == sig and sc_cached[1].max_cache_len >= needed_len:
+            backbone.__dict__[_RUNNER_ATTR] = sc_cached
+            return sc_cached[1]
+        sidecar.__dict__.pop(_SIDECAR_RUNNER_ATTR, None)
+        del sc_cached
     backbone.__dict__.pop(_RUNNER_ATTR, None)
     del cached
     min_cap = 4096 if lm_head.weight.device.type == "cuda" else 256
     cap = max(min_cap, 1 << max(1, needed_len - 1).bit_length())
     runner = StaticCudaGraphRunner(model, backbone, lm_head, sidecar, cuda_moe, kernel, max_cache_len=cap)
-    backbone.__dict__[_RUNNER_ATTR] = (sig, runner)
+    entry = (sig, runner)
+    backbone.__dict__[_RUNNER_ATTR] = entry
+    if sidecar is not None:
+        sidecar.__dict__[_SIDECAR_RUNNER_ATTR] = entry
+        known = backbone.__dict__.get(_KNOWN_SIDECARS_ATTR)
+        if not isinstance(known, weakref.WeakSet):
+            known = weakref.WeakSet()
+            backbone.__dict__[_KNOWN_SIDECARS_ATTR] = known
+        known.add(sidecar)
     return runner
 
 
@@ -951,6 +1088,8 @@ def fast_generate(model: nn.Module, orig_generate: Any, *args: Any, **kwargs: An
     try:
         runner = _get_or_create_runner(model, backbone, lm_head, sidecar, cuda_moe, kern, needed_len=needed_len)
     except (RuntimeError, torch.cuda.OutOfMemoryError):
+        if sidecar is not None:
+            sidecar.__dict__.pop(_SIDECAR_RUNNER_ATTR, None)
         invalidate_static_runner(model)
         runner = None
     # The exception traceback can keep the failed capture's buffers alive until the handler exits.

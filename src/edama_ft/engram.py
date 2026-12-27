@@ -483,6 +483,11 @@ class EdamaEngramSidecar(nn.Module):
         self._session.clear()
         self._current_ids = None
 
+    def train(self, mode: bool = True) -> EdamaEngramSidecar:
+        if mode:
+            self.__dict__.pop("_edama_sidecar_runner", None)
+        return super().train(mode)
+
     def clone_session(self, device: torch.device | str | None = None) -> EngramSessionState:
         def _clone_map(src: dict[int, torch.Tensor]) -> dict[int, torch.Tensor]:
             if device is None:

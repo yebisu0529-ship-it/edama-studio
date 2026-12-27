@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import sys
 import types
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -402,7 +404,12 @@ def test_fast_generate_eligibility_guards_reject_incompatible_inputs(
 
     active_attn_sidecar = _build_sidecar_128(tok, attn_scale=0.25)
     with active_attn_sidecar.attach(model):
-        assert explain_fast_generate_eligibility(model, {"input_ids": ids, "max_new_tokens": 4}) == "active_engram_attention"
+        assert explain_fast_generate_eligibility(model, {"input_ids": ids, "max_new_tokens": 4}) is None
+        active_attn_sidecar.train()
+        try:
+            assert explain_fast_generate_eligibility(model, {"input_ids": ids, "max_new_tokens": 4}) == "sidecar_training"
+        finally:
+            active_attn_sidecar.eval()
 
     monkeypatch.setattr(fast_decode, "_get_cuda_moe_module", lambda: None)
     assert explain_fast_generate_eligibility(model, {"input_ids": ids, "max_new_tokens": 4}) == "cuda_bindings_missing"
@@ -694,17 +701,19 @@ def test_prefix_cache_and_engram_sidecar_parity_under_fast_decode(
     fast_decode.invalidate_static_runner(model)
 
 
-def test_active_2048_engram_attention_falls_back_preserving_exact_window_parity(
+@pytest.mark.parametrize("cpu_offload", [False, True])
+def test_active_2048_engram_attention_runs_fast_decode_preserving_exact_window_parity(
     monkeypatch: pytest.MonkeyPatch,
     tok: _FastTestTok,
+    cpu_offload: bool,
 ) -> None:
     model = _build_fast_eligible_bf16_model(len(tok))
-    sidecar_attn = _build_sidecar_128(tok, cpu_offload=False, attn_scale=0.30)
+    sidecar_attn = _build_sidecar_128(tok, cpu_offload=cpu_offload, attn_scale=0.30)
     monkeypatch.delenv("EDAMA_FAST_DECODE", raising=False)
     monkeypatch.delenv("EDAMA_GPU_MOE_BACKEND", raising=False)
 
     ref_cache = HybridPrefixCache(KVCacheConfig(enabled=True, max_slots=4, cpu_offload_snapshots=True, prefill_chunk_tokens=7))
-    collect_chat_completion(
+    baseline_t1 = collect_chat_completion(
         stream_chat_events(model, tok, TURNS_1, max_new_tokens=6, temperature=0.0, sidecar=sidecar_attn, prefix_cache=ref_cache)
     )
     baseline_t2 = collect_chat_completion(
@@ -713,16 +722,71 @@ def test_active_2048_engram_attention_falls_back_preserving_exact_window_parity(
 
     counts = _enable_mock_fast_decode(monkeypatch)
     cache = HybridPrefixCache(KVCacheConfig(enabled=True, max_slots=4, cpu_offload_snapshots=True, prefill_chunk_tokens=7))
-    collect_chat_completion(
+    got_t1 = collect_chat_completion(
         stream_chat_events(model, tok, TURNS_1, max_new_tokens=6, temperature=0.0, sidecar=sidecar_attn, prefix_cache=cache)
     )
+    assert got_t1["content"] == baseline_t1["content"]
+    assert counts["mamba2_step"] > 0, "active EngramEdit attention must run through StaticCudaGraphRunner"
+    assert not hasattr(_unwrap_backbone(model), "_edama_static_runner")
+    runner_t1 = sidecar_attn.__dict__.get("_edama_sidecar_runner")
+    assert runner_t1 is not None
+
+    mamba_after_t1 = counts["mamba2_step"]
     got_t2 = collect_chat_completion(
         stream_chat_events(model, tok, TURNS_2, max_new_tokens=8, temperature=0.0, sidecar=sidecar_attn, prefix_cache=cache)
     )
     assert got_t2["content"] == baseline_t2["content"]
     assert got_t2["stats"]["kv_cache"]["prefix_hit_tokens"] > 0
-    assert counts["mamba2_step"] == 0
+    assert counts["mamba2_step"] > mamba_after_t1
+    assert sidecar_attn.__dict__.get("_edama_sidecar_runner") is runner_t1, "runner must be reused across turns without recapture"
     assert not hasattr(_unwrap_backbone(model), "_edama_static_runner")
+    fast_decode.invalidate_static_runner(model)
+    assert "_edama_sidecar_runner" not in sidecar_attn.__dict__
+
+
+def test_engram_attention_2048_window_rollover_parity_and_zero_leak_gc(
+    monkeypatch: pytest.MonkeyPatch,
+    tok: _FastTestTok,
+) -> None:
+    model = _build_fast_eligible_bf16_model(len(tok))
+    backbone = _unwrap_backbone(model)
+    sidecar = _build_sidecar_128(tok, cpu_offload=False, attn_scale=0.35)
+    sd_keys_before = set(sidecar.state_dict().keys())
+
+    # Prompt > 2048 tokens so prefill trims session.mem_keys to 2048 and decode slides the left window edge each step.
+    torch.manual_seed(77)
+    long_prompt = torch.randint(10, len(tok) - 2, (1, 2052), dtype=torch.long)
+
+    monkeypatch.delenv("EDAMA_FAST_DECODE", raising=False)
+    monkeypatch.delenv("EDAMA_GPU_MOE_BACKEND", raising=False)
+    with sidecar.attach(model), torch.no_grad():
+        sidecar.reset_state()
+        ref_ids = model.generate(input_ids=long_prompt, max_new_tokens=6, do_sample=False, use_cache=True)
+        ref_mem_k0 = sidecar._session.mem_keys[0].clone()
+        ref_mem_v0 = sidecar._session.mem_values[0].clone()
+    assert int(ref_mem_k0.shape[1]) == 2048
+
+    counts = _enable_mock_fast_decode(monkeypatch)
+    with sidecar.attach(model), torch.no_grad():
+        sidecar.reset_state()
+        got_ids = fast_generate(model, model.generate, input_ids=long_prompt, max_new_tokens=6, do_sample=False, use_cache=True)
+        got_mem_k0 = sidecar._session.mem_keys[0].clone()
+        got_mem_v0 = sidecar._session.mem_values[0].clone()
+        runner_ref = weakref.ref(backbone.__dict__["_edama_static_runner"][1])
+
+    assert counts["mamba2_step"] > 0
+    assert torch.equal(got_ids, ref_ids)
+    assert int(got_mem_k0.shape[1]) == 2048
+    assert torch.allclose(got_mem_k0.float(), ref_mem_k0.float(), atol=1e-2)
+    assert torch.allclose(got_mem_v0.float(), ref_mem_v0.float(), atol=1e-2)
+    assert set(sidecar.state_dict().keys()) == sd_keys_before
+    assert not hasattr(backbone, "_edama_static_runner")
+
+    sidecar_ref = weakref.ref(sidecar)
+    del sidecar
+    gc.collect()
+    assert sidecar_ref() is None, "backbone must not keep detached sidecar alive"
+    assert runner_ref() is None, "dropping detached sidecar must release its cached runner"
 
 
 def test_engram_attachment_does_not_pollute_state_dict_or_parameters_and_rank_cell_validates_shapes(
@@ -803,7 +867,7 @@ def test_runner_invalidation_on_detach_hotswap_engram_edit_unload_and_autograd(
     tmp_path: Path,
     tok: _FastTestTok,
 ) -> None:
-    _enable_mock_fast_decode(monkeypatch)
+    counts = _enable_mock_fast_decode(monkeypatch)
     base_model = _build_fast_eligible_bf16_model(len(tok))
     backbone = _unwrap_backbone(base_model)
 
@@ -901,6 +965,22 @@ def test_runner_invalidation_on_detach_hotswap_engram_edit_unload_and_autograd(
     )
     assert Path(edit_res["output_dir"]).is_dir()
     assert mgr.prefix_cache.get_stats()["slots_used"] == 0
+    assert not hasattr(backbone, "_edama_static_runner")
+
+    mamba_before_edited = counts["mamba2_step"]
+    edited_stream = collect_chat_completion(
+        stream_chat_events(
+            mgr.model,
+            mgr.tokenizer,
+            TURNS_1,
+            max_new_tokens=6,
+            temperature=0.0,
+            sidecar=mgr.sidecar,
+            prefix_cache=mgr.prefix_cache,
+        )
+    )
+    assert edited_stream["stats"]["completion_tokens"] >= 1
+    assert counts["mamba2_step"] > mamba_before_edited, "live EngramEdit sidecar must stay eligible for fast_decode"
     assert not hasattr(backbone, "_edama_static_runner")
 
     fast_generate(mgr.model, mgr.model.generate, input_ids=torch.tensor([[10, 11, 12, 13]]), max_new_tokens=4, do_sample=False)
