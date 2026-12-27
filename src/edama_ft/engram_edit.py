@@ -139,6 +139,7 @@ def edit_engram_lore(
 
     model.eval()
     sidecar.eval()
+    sidecar.__dict__.pop("_edama_sidecar_runner", None)
 
     normalized_lore, _ = normalize_lore_data(lore_data)
     edit_pairs = [_build_edit_batch(e, tokenizer, dev) for e in normalized_lore["edits"]]
@@ -422,6 +423,7 @@ def edit_engram_lore(
                 blk.gradient_checkpointing = was_gc
         model.eval()
         sidecar.eval()
+        sidecar.__dict__.pop("_edama_sidecar_runner", None)
 
     with sidecar.attach(model):
         after_edit_nll, after_edit_prob = _score_pairs(model, probe_pairs)

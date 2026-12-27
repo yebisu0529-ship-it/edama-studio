@@ -172,7 +172,7 @@ Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` 
 [sora2005-dev さんの PR #1](https://github.com/yebisu0529-ship-it/edama-studio/pull/1) をもとに、GPU での Expert 計算、CUDA Graph による生成、INT4 変換結果の保存を追加しました。いずれも既定では無効です。使う機能の環境変数を起動前に設定します。
 
 - `EDAMA_GPU_MOE_BACKEND=cuda` で GPU 上の 3 値・INT4・W4A8 の Expert をまとめて計算します。初回は同梱の CUDA ソースを `nvcc` と C++ コンパイラでビルドします。Windows では Visual Studio の C++ ビルドツールも使います。ビルドできない環境や対象外の入力では従来の計算を使います。`/api/status` の `hybrid_engine.gpu_backend` と `patched_gpu_layers` で選択された実装と対象層数を確認できます。丸めや加算順の違いで、同じプロンプトやシードでも標準版と文章が変わることがあります。
-- `EDAMA_GPU_MOE_BACKEND=cuda` と `EDAMA_FAST_DECODE=1` を併用すると、対応するモデルで 1 トークンずつ生成する際に CUDA Graph を使います。初回はグラフの準備に時間と VRAM を使います。CPU に一部の層を置く構成にも対応しています。生成上限が 1 トークンの場合や Engram の記憶に対する Attention が有効な場合などは標準の生成処理を使います。
+- `EDAMA_GPU_MOE_BACKEND=cuda` と `EDAMA_FAST_DECODE=1` を併用すると、対応するモデルで 1 トークンずつ生成する際に CUDA Graph を使います。初回はグラフの準備に時間と VRAM を使います。CPU に一部の層を置く構成や `EngramEdit` 後の記憶 Attention が有効な構成にも対応しています。生成上限が 1 トークンの場合などは標準の生成処理を使います。
 - `EDAMA_INT4_CACHE=1` で、BF16 の重みを読み込み中に INT4 に変換したときだけ、その結果をユーザー別のキャッシュに保存します。小説版 31B では 1 モデルあたり約 18 GiB の空き領域に加え、保存時に 2 GiB の余裕が必要です。保存先は通常 `~/.cache/edama-studio/int4-cache/` です。Linux で `XDG_CACHE_HOME` が絶対パスならその下の `edama-studio/int4-cache/` に置きます。重みの変更やキャッシュの破損を検出すると元のモデルを読み直します。配布済みの 3 値版・W4A8 版・GGUF 版には使いません。
 
 設定を外して再起動すると標準の動作に戻ります。キャッシュのファイルは残ります。

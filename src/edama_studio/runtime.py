@@ -441,6 +441,8 @@ class RuntimeManager:
                 if self.engram_cpu_offload and dev.type == "cuda":
                     sidecar = EdamaEngramSidecar.from_pretrained(out_dir, cpu_offload=True)
                     sidecar.move_to_device(dev, dtype=torch.bfloat16)
+                else:
+                    sidecar.move_to_device(dev, dtype=torch.bfloat16)
                 sidecar.eval()
                 self.sidecar = sidecar
                 self.engram_path = str(out_dir)
